@@ -1,5 +1,5 @@
 // Версию поднимает GitHub Action при обновлении расписания; при ручных правках сайта поднимайте сами
-const VERSION = "rooms-2026-11-02-r2";
+const VERSION = "rooms-2026-11-16-r4";
 const ASSETS = ["/", "/data/schedule.json", "/manifest.webmanifest", "/icons/apple-touch-icon.png", "/icons/icon-192.png", "/icons/icon-512.png", "/icons/favicon-32.png"];
 
 self.addEventListener("install", e => {
