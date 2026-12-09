@@ -15,7 +15,10 @@ import argparse
 import json
 import re
 import sys
+import time
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from urllib.parse import urljoin
 
 import requests
 from bs4 import BeautifulSoup, Tag
@@ -49,19 +52,55 @@ def decode(content: bytes, http_charset: str | None) -> str:
     return content.decode("windows-1251", "replace")
 
 
-def fetch(session: requests.Session, path: str, cache: Path | None) -> str | None:
+class ScheduleError(ValueError):
+    """Источник не отдал полное расписание."""
+
+
+def is_department_page(path: str) -> bool:
+    return path.count("/") == 2
+
+
+def fetch(session: requests.Session, path: str) -> tuple[str | None, str]:
     url = f"{BASE}/{path}"
     r = session.get(url, timeout=30, allow_redirects=False)
-    if r.status_code in (301, 302, 303, 307, 308):
-        # кафедральные страницы, которых нет, редиректят на страницу потока
-        print(f"  {path}: {r.status_code} -> {r.headers.get('Location')}, пропуск", file=sys.stderr)
-        return None
+    content_type = r.headers.get("content-type", "")
+    details = f"HTTP {r.status_code}, {content_type or 'без Content-Type'}, {len(r.content)} байт"
+    if 300 <= r.status_code < 400:
+        location = r.headers.get("Location", "")
+        parent_url = BASE + "/" + path.rsplit("/", 1)[0] + ".htm"
+        # Только ожидаемый редирект необязательной кафедральной страницы.
+        if (is_department_page(path) and r.status_code in (301, 302, 303, 307, 308)
+                and urljoin(url, location) == parent_url):
+            print(f"  {path}: {r.status_code} -> {location}, расписание уже в потоке", file=sys.stderr)
+            return None, details
+        raise ScheduleError(f"{details}: неожиданный редирект -> {location!r}")
     r.raise_for_status()
-    text = decode(r.content, r.encoding if "charset" in r.headers.get("content-type", "") else None)
-    if cache:
-        out = cache / path.replace("/", "_")
-        out.write_text(text, encoding="utf-8")
-    return text
+    if r.status_code != 200:
+        raise ScheduleError(f"{details}: ожидался HTTP 200")
+    return decode(r.content, r.encoding if "charset" in content_type else None), details
+
+
+def load_page(session: requests.Session, course: int, path: str, cache: Path | None) -> list[dict]:
+    url = f"{BASE}/{path}"
+    for attempt, delay in enumerate((2, 5, None), 1):
+        details = ""
+        try:
+            html, details = fetch(session, path)
+            if html is None:
+                return []
+            rows = parse_page(html, course)
+            if not rows and not is_department_page(path):
+                raise ScheduleError("в обязательном потоке нет занятий")
+            if cache:
+                (cache / path.replace("/", "_")).write_text(html, encoding="utf-8")
+            return rows
+        except (requests.RequestException, ValueError) as exc:
+            reason = f"{url}: {exc}" + (f" ({details})" if details else "")
+            if delay is None:
+                raise ScheduleError(f"{reason}; не удалось за {attempt} попытки") from exc
+            print(f"  {reason}; повтор через {delay} с", file=sys.stderr)
+            time.sleep(delay)
+    raise AssertionError("unreachable")
 
 
 # ---------- нормализация ----------
@@ -227,7 +266,12 @@ def build_grid(table: Tag):
 def parse_page(html: str, course: int) -> list[dict]:
     soup = BeautifulSoup(html, "html.parser")
     header = soup.find("tr", class_="tdheader")
+    if header is None:
+        page_title = clean(soup.title.get_text(" ")) if soup.title else ""
+        raise ScheduleError(f"не найден заголовок таблицы tr.tdheader (title={page_title[:120]!r})")
     table = header.find_parent("table")
+    if table is None:
+        raise ScheduleError("заголовок расписания вне таблицы")
     rows, grid = build_grid(table)
     hdr_r = rows.index(header)
 
@@ -237,6 +281,8 @@ def parse_page(html: str, course: int) -> list[dict]:
             g = header_groups(td.get_text(" "))
             if g and "ГРУППЫ" not in td.get_text():
                 col_groups[c] = g
+    if not col_groups:
+        raise ScheduleError("в таблице нет заголовков групп")
 
     # строки -> (день, пара, номер подстроки, число подстрок)
     slot: dict[int, tuple[int, int, int, int]] = {}
@@ -257,7 +303,11 @@ def parse_page(html: str, course: int) -> list[dict]:
             pair_order += 1
         start = clean(td.get_text(" ")).split(" ")[0]
         pair = PAIR_BY_START.get(start, pair_order)
+        if not (1 <= day <= 6 and 1 <= pair <= 6):
+            raise ScheduleError(f"некорректный слот: день {day}, пара {pair}")
         slot[r] = (day, pair, r - r0, int(td.get("rowspan", 1)))
+    if not slot:
+        raise ScheduleError("не найдено ни одного слота занятий")
 
     records = []
     seen = set()
@@ -294,6 +344,21 @@ def parse_page(html: str, course: int) -> list[dict]:
     return records
 
 
+def write_schedule(output: Path, payload: str) -> None:
+    # Не оставляем наполовину записанный JSON даже при сбое во время записи.
+    tmp = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=output.parent,
+                                prefix=output.name + ".", delete=False) as handle:
+            tmp = Path(handle.name)
+            handle.write(payload)
+        tmp.chmod(output.stat().st_mode & 0o777 if output.exists() else 0o644)
+        tmp.replace(output)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("-o", "--output", default="data/schedule.json")
@@ -306,10 +371,10 @@ def main():
     session = requests.Session()
     all_records, seen = [], set()
     for course, path in PAGES:
-        html = fetch(session, path, cache)
-        if html is None:
-            continue
-        recs = parse_page(html, course)
+        try:
+            recs = load_page(session, course, path, cache)
+        except ScheduleError as exc:
+            sys.exit(f"Расписание не обновлено, предыдущий файл сохранён: {exc}")
         new = 0
         for rec in recs:
             k = json.dumps(rec, ensure_ascii=False, sort_keys=True)
@@ -324,7 +389,7 @@ def main():
     all_records.sort(key=lambda x: (x["course"], x["group"], x["day"], x["pair"], x["week"]))
     # одна запись на строку: файл компактный, а изменения расписания читаются в git diff
     lines = ",\n".join(json.dumps(r, ensure_ascii=False, separators=(",", ":")) for r in all_records)
-    Path(args.output).write_text(f"[\n{lines}\n]\n", encoding="utf-8")
+    write_schedule(Path(args.output), f"[\n{lines}\n]\n")
     n_raw = sum("raw" in r for r in all_records)
     print(f"Сохранено {len(all_records)} записей в {args.output} (с raw: {n_raw})", file=sys.stderr)
 
